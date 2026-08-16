@@ -21,65 +21,22 @@ The pipeline outputs two predictions per day, per cultivar-susceptibility group:
 
 ## Architecture
 
-```
-                         ┌─────────────────────────┐
-                         │   Raw weather + foci     │
-                         │   time series (per plot)  │
-                         └───────────┬───────────────┘
-                                     │
-                         ┌───────────▼───────────────┐
-                         │  Season chunking + gap      │
-                         │  detection (>14d gap = new   │
-                         │  chunk), linear interpolation │
-                         └───────────┬───────────────┘
-                                     │
-                         ┌───────────▼───────────────┐
-                         │  Feature engineering:        │
-                         │  3d/7d rolling weather,       │
-                         │  foci lags/rolls/diffs,       │
-                         │  AT_range, susceptibility     │
-                         │  one-hot                      │
-                         └───────────┬───────────────┘
-                                     │
-              ┌──────────────────────┼──────────────────────┐
-              │                                              │
-   ┌──────────▼───────────┐                    ┌─────────────▼──────────────┐
-   │   STAGE 1 (gate)       │                    │  Smith-Kerns switch date     │
-   │   RandomForest         │                    │  detector (per susc./year):  │
-   │   classifier, weather   │                    │  logistic RH/AT risk model,  │
-   │   only → P(outbreak)    │                    │  5-day rolling window,       │
-   │   thresholded (~0.30)   │                    │  fires at psk >= 20          │
-   └──────────┬───────────┘                    └─────────────┬──────────────┘
-              │                                              │
-              │                        ┌─────────────────────┴─────────────────────┐
-              │                        │                                           │
-              │           ┌────────────▼────────────┐              ┌───────────────▼───────────────┐
-              │           │  STAGE 2 — EARLY (recursive)│              │  STAGE 2 — LATE (non-recursive)  │
-              │           │  Before SK spike            │              │  After SK spike                  │
-              │           │  darts XGBModel/LightGBM     │              │  darts XGBModel/LightGBM          │
-              │           │  weather rolling covariates   │              │  weather rolling covariates        │
-              │           │  + foci-history covariates    │              │  + slope-lag momentum only         │
-              │           │  (Foci_roll, foci_slope_lag,   │              │  (cold-start augmented: first        │
-              │           │   Foci_growth, ...)             │              │   30d / first-half zeroed to force  │
-              │           │  → predicted foci_slope         │              │   the model off foci history)        │
-              │           └────────────┬────────────┘              └───────────────┬───────────────┘
-              │                        │                                           │
-              │                        └─────────────────────┬─────────────────────┘
-              │                                              │
-              └──────────────────────┬───────────────────────┘
-                                     │
-                         ┌───────────▼───────────────┐
-                         │  Gated combination:           │
-                         │  Stage 2 slope prediction      │
-                         │  zeroed out wherever Stage 1    │
-                         │  says "no outbreak"              │
-                         └───────────┬───────────────┘
-                                     │
-                         ┌───────────▼───────────────┐
-                         │  Per-susceptibility &          │
-                         │  combined metrics, predictions  │
-                         │  CSV, JSON summary               │
-                         └───────────────────────────────┘
+```mermaid
+flowchart TD
+    A["Raw weather + foci time series (per plot)"] --> B["Season chunking + gap detection\n(>14d gap = new chunk), linear interpolation"]
+    B --> C["Feature engineering:\n3d/7d rolling weather, foci lags/rolls/diffs,\nAT_range, susceptibility one-hot"]
+
+    C --> D["STAGE 1 — outbreak gate\nRandomForest classifier, weather only\n→ P(outbreak), thresholded (~0.30)"]
+    C --> E["Smith-Kerns switch-date detector\n(per susceptibility / year):\nlogistic RH/AT risk model, 5-day\nrolling window, fires at P(risk) ≥ 20%"]
+
+    E -->|before switch date| F["STAGE 2 — EARLY (recursive)\ndarts XGBModel / LightGBM\nweather rolling covariates\n+ full foci-history covariates\n(Foci_roll, foci_slope_lag, Foci_growth, ...)\n→ predicted foci_slope"]
+    E -->|at/after switch date| G["STAGE 2 — LATE (non-recursive)\ndarts XGBModel / LightGBM\nweather rolling covariates\n+ slope-lag momentum only\n(cold-start augmented: first 30d /\nfirst-half zeroed to force off foci history)\n→ predicted foci_slope"]
+
+    D --> H["Gated combination:\nStage 2 slope prediction zeroed out\nwherever Stage 1 says 'no outbreak'"]
+    F --> H
+    G --> H
+
+    H --> I["Per-susceptibility & combined metrics,\npredictions CSV, JSON summary"]
 ```
 
 ### Stage 1 — Outbreak gate
